@@ -16,10 +16,17 @@ import (
 )
 
 const (
-	passageChars    = 2500
-	minPassageChars = 200
-	maxScore        = 250
-	maxWordCount    = 1000
+	passageChars       = 2500
+	minPassageChars    = 200
+	maxScore           = 250
+	maxWordCount       = 1000
+	initialChunkWords  = 35
+	nextChunkWords     = 30
+	maxBeginDelaySec   = 300.0 // 5 minutes to press the first key after clicking Start
+	minFinishSec       = 58.5
+	maxFinishSec       = 72.0
+	chunkPrefetchChars = 180 // client may request next chunk when within ~180 runes of end
+	maxChunkRateCPS    = 32.0
 )
 
 var (
@@ -35,11 +42,21 @@ type startTestReq struct {
 type startTestRes struct {
 	ID   string `json:"id"`
 	Text string `json:"text"`
+	Done bool   `json:"done"`
+}
+
+type chunkTestReq struct {
+	TypedChars int `json:"typedChars"`
+}
+
+type chunkTestRes struct {
+	Text string `json:"text"`
+	Done bool   `json:"done"`
 }
 
 type finishTestReq struct {
-	Typed    *string `json:"typed"`
-	Accuracy float64 `json:"accuracy"`
+	Mode   string     `json:"mode"`
+	Events []KeyEvent `json:"events"`
 }
 
 func (s *Server) handleStartTest(w http.ResponseWriter, r *http.Request) {
@@ -72,7 +89,9 @@ func (s *Server) handleStartTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Clean up old runs and invalidate any unfinished concurrent run (prevents parallel test farming).
 	_, _ = tx.Exec(r.Context(), `delete from test_runs where user_id = $1 and started_at < now() - interval '1 day'`, uid)
+	_, _ = tx.Exec(r.Context(), `update test_runs set invalidated = true where user_id = $1 and finished_at is null and not invalidated`, uid)
 
 	rows, err := tx.Query(r.Context(), `
 		with picks as materialized (
@@ -109,15 +128,20 @@ func (s *Server) handleStartTest(w http.ResponseWriter, r *http.Request) {
 	}
 	rows.Close()
 
-	if utf8.RuneCountInString(text.String()) < minPassageChars {
+	fullPassage := text.String()
+	if utf8.RuneCountInString(fullPassage) < minPassageChars {
 		problem.Write(w, http.StatusBadRequest, "Not enough words for this language")
 		return
 	}
 
+	firstChunk, revealedWords, done := passageSlice(fullPassage, 0, initialChunkWords)
+	initialLog, _ := json.Marshal([]chunkRecord{{Words: revealedWords, Chars: 0, AtMs: 0}})
+
 	var id string
 	if err := tx.QueryRow(r.Context(),
-		`insert into test_runs (user_id, lang, layout, passage) values ($1, $2, $3, $4) returning id::text`,
-		uid, body.Lang, body.Layout, text.String(),
+		`insert into test_runs (user_id, lang, layout, passage, revealed_words, chunk_log)
+		 values ($1, $2, $3, $4, $5, $6::jsonb) returning id::text`,
+		uid, body.Lang, body.Layout, fullPassage, revealedWords, string(initialLog),
 	).Scan(&id); err != nil {
 		problem.Write(w, http.StatusInternalServerError, "Could not create test run")
 		return
@@ -128,7 +152,164 @@ func (s *Server) handleStartTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	problem.WriteJSON(w, http.StatusOK, startTestRes{ID: id, Text: text.String()})
+	problem.WriteJSON(w, http.StatusOK, startTestRes{ID: id, Text: firstChunk, Done: done})
+}
+
+// handleBeginTest stamps the server-side first-keystroke time so the 60-second clock
+// starts when the user begins typing (with a strict 5-minute idle limit after test creation).
+func (s *Server) handleBeginTest(w http.ResponseWriter, r *http.Request) {
+	uid := auth.UserID(r.Context())
+	runID := r.PathValue("id")
+
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		problem.Write(w, http.StatusInternalServerError, "Could not begin test")
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	var finished, invalidated, alreadyBegan bool
+	var createdAgeSec float64
+	err = tx.QueryRow(r.Context(), `
+		select finished_at is not null,
+		       invalidated,
+		       began_at is not null,
+		       extract(epoch from now() - started_at)::float8
+		from test_runs where id = $1::uuid and user_id = $2 for update`,
+		runID, uid,
+	).Scan(&finished, &invalidated, &alreadyBegan, &createdAgeSec)
+	if errors.Is(err, pgx.ErrNoRows) {
+		problem.Write(w, http.StatusNotFound, "Unknown test")
+		return
+	}
+	if err != nil {
+		problem.Write(w, http.StatusBadRequest, "Unknown test")
+		return
+	}
+	if finished || invalidated {
+		problem.Write(w, http.StatusConflict, "Test is no longer active")
+		return
+	}
+	if alreadyBegan {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if createdAgeSec > maxBeginDelaySec {
+		_, _ = tx.Exec(r.Context(), `update test_runs set invalidated = true where id = $1::uuid`, runID)
+		_ = tx.Commit(r.Context())
+		problem.Write(w, http.StatusBadRequest, "Test expired before starting")
+		return
+	}
+
+	if _, err := tx.Exec(r.Context(), `update test_runs set began_at = now() where id = $1::uuid`, runID); err != nil {
+		problem.Write(w, http.StatusInternalServerError, "Could not begin test")
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		problem.Write(w, http.StatusInternalServerError, "Could not begin test")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleNextChunk progressively reveals the next slice of words only as the user types
+// close to the end of the currently revealed text, stamping the server delivery time.
+func (s *Server) handleNextChunk(w http.ResponseWriter, r *http.Request) {
+	uid := auth.UserID(r.Context())
+	runID := r.PathValue("id")
+
+	var body chunkTestReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || body.TypedChars < 0 {
+		problem.Write(w, http.StatusBadRequest, "Invalid JSON body")
+		return
+	}
+
+	tx, err := s.db.Begin(r.Context())
+	if err != nil {
+		problem.Write(w, http.StatusInternalServerError, "Could not load next chunk")
+		return
+	}
+	defer tx.Rollback(r.Context())
+
+	var passage, chunkLogJSON string
+	var revealedWords int
+	var finished, invalidated, hasBegan bool
+	var elapsedSec, createdAgeSec float64
+	err = tx.QueryRow(r.Context(), `
+		select passage, revealed_words, chunk_log::text,
+		       finished_at is not null, invalidated, began_at is not null,
+		       extract(epoch from now() - coalesce(began_at, started_at))::float8,
+		       extract(epoch from now() - started_at)::float8
+		from test_runs where id = $1::uuid and user_id = $2 for update`,
+		runID, uid,
+	).Scan(&passage, &revealedWords, &chunkLogJSON, &finished, &invalidated, &hasBegan, &elapsedSec, &createdAgeSec)
+	if errors.Is(err, pgx.ErrNoRows) {
+		problem.Write(w, http.StatusNotFound, "Unknown test")
+		return
+	}
+	if err != nil {
+		problem.Write(w, http.StatusBadRequest, "Unknown test")
+		return
+	}
+	if finished || invalidated {
+		problem.Write(w, http.StatusConflict, "Test is no longer active")
+		return
+	}
+	if !hasBegan {
+		if createdAgeSec > maxBeginDelaySec {
+			problem.Write(w, http.StatusBadRequest, "Test expired")
+			return
+		}
+		_, _ = tx.Exec(r.Context(), `update test_runs set began_at = now() where id = $1::uuid`, runID)
+		elapsedSec = 0
+	}
+	if elapsedSec > maxFinishSec {
+		problem.Write(w, http.StatusBadRequest, "Test expired")
+		return
+	}
+
+	_, revealedChars := passagePrefix(passage, revealedWords)
+
+	// Require the client to be reasonably close to the end of the revealed buffer before releasing more.
+	if body.TypedChars+chunkPrefetchChars < revealedChars {
+		problem.Write(w, http.StatusTooManyRequests, "Chunk requested too early")
+		return
+	}
+	// Prevent rapid prefetch farming: revealed characters cannot outpace a 32 chars/sec ceiling.
+	if float64(body.TypedChars) > (elapsedSec+2.0)*maxChunkRateCPS {
+		problem.Write(w, http.StatusTooManyRequests, "Chunk rate exceeded")
+		return
+	}
+
+	nextText, newRevealedWords, done := passageSlice(passage, revealedWords, nextChunkWords)
+	if nextText == "" {
+		problem.WriteJSON(w, http.StatusOK, chunkTestRes{Text: "", Done: true})
+		return
+	}
+
+	var chunks []chunkRecord
+	_ = json.Unmarshal([]byte(chunkLogJSON), &chunks)
+	// Next chunk begins after the space separating the previous revealed prefix from nextText.
+	chunks = append(chunks, chunkRecord{
+		Words: newRevealedWords,
+		Chars: revealedChars + 1,
+		AtMs:  int64(math.Round(elapsedSec * 1000)),
+	})
+	updatedLog, _ := json.Marshal(chunks)
+
+	if _, err := tx.Exec(r.Context(),
+		`update test_runs set revealed_words = $1, chunk_log = $2::jsonb where id = $3::uuid`,
+		newRevealedWords, string(updatedLog), runID,
+	); err != nil {
+		problem.Write(w, http.StatusInternalServerError, "Could not update chunk state")
+		return
+	}
+	if err := tx.Commit(r.Context()); err != nil {
+		problem.Write(w, http.StatusInternalServerError, "Could not load next chunk")
+		return
+	}
+
+	problem.WriteJSON(w, http.StatusOK, chunkTestRes{Text: nextText, Done: done})
 }
 
 func (s *Server) handleFinishTest(w http.ResponseWriter, r *http.Request) {
@@ -136,11 +317,10 @@ func (s *Server) handleFinishTest(w http.ResponseWriter, r *http.Request) {
 	runID := r.PathValue("id")
 
 	var body finishTestReq
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64_000)).Decode(&body); err != nil || body.Typed == nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 512_000)).Decode(&body); err != nil {
 		problem.Write(w, http.StatusBadRequest, "Invalid JSON body")
 		return
 	}
-	typed := *body.Typed
 
 	tx, err := s.db.Begin(r.Context())
 	if err != nil {
@@ -149,15 +329,18 @@ func (s *Server) handleFinishTest(w http.ResponseWriter, r *http.Request) {
 	}
 	defer tx.Rollback(r.Context())
 
-	var layout, passage string
-	var finished bool
+	var layout, passage, chunkLogJSON string
+	var revealedWords int
+	var finished, invalidated bool
 	var elapsedSeconds float64
 	err = tx.QueryRow(r.Context(), `
-		select layout, passage, finished_at is not null as finished,
-		       extract(epoch from now() - started_at)::float8 as elapsed_seconds
+		select layout, passage, revealed_words, chunk_log::text,
+		       finished_at is not null as finished,
+		       invalidated,
+		       extract(epoch from now() - coalesce(began_at, started_at))::float8 as elapsed_seconds
 		from test_runs where id = $1::uuid and user_id = $2 for update`,
 		runID, uid,
-	).Scan(&layout, &passage, &finished, &elapsedSeconds)
+	).Scan(&layout, &passage, &revealedWords, &chunkLogJSON, &finished, &invalidated, &elapsedSeconds)
 	if errors.Is(err, pgx.ErrNoRows) {
 		problem.Write(w, http.StatusNotFound, "Unknown test")
 		return
@@ -171,29 +354,36 @@ func (s *Server) handleFinishTest(w http.ResponseWriter, r *http.Request) {
 		problem.Write(w, http.StatusConflict, "Test already submitted")
 		return
 	}
-	if elapsedSeconds < 59 {
+	if invalidated {
+		problem.Write(w, http.StatusConflict, "Test was invalidated")
+		return
+	}
+	if elapsedSeconds < minFinishSec {
 		problem.Write(w, http.StatusBadRequest, "Test finished too early")
 		return
 	}
-	if elapsedSeconds > 2*60*60 {
+	if elapsedSeconds > maxFinishSec {
+		_, _ = tx.Exec(r.Context(), `update test_runs set invalidated = true where id = $1::uuid`, runID)
+		_ = tx.Commit(r.Context())
 		problem.Write(w, http.StatusBadRequest, "Test expired")
 		return
 	}
-	if utf8.RuneCountInString(typed) > utf8.RuneCountInString(passage) {
-		problem.Write(w, http.StatusBadRequest, "Typed text is longer than the passage")
+
+	var chunks []chunkRecord
+	_ = json.Unmarshal([]byte(chunkLogJSON), &chunks)
+	_, revealedChars := passagePrefix(passage, revealedWords)
+
+	res, err := ReplayAndVerify(passage, revealedChars, chunks, body.Mode, body.Events)
+	if err != nil {
+		// One-strike per run: prevent attackers from probing/tweaking payloads against the same run ID.
+		_, _ = tx.Exec(r.Context(), `update test_runs set invalidated = true where id = $1::uuid`, runID)
+		_ = tx.Commit(r.Context())
+		problem.Write(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	score := CorrectWords(passage, typed)
-	if score > maxScore {
-		problem.Write(w, http.StatusBadRequest, "Implausible score")
-		return
-	}
-
-	acc := 0.0
-	if !math.IsNaN(body.Accuracy) && !math.IsInf(body.Accuracy, 0) {
-		acc = math.Max(0, math.Min(100, body.Accuracy))
-	}
+	score := res.Score
+	acc := res.Accuracy
 	today := time.Now().UTC().Format("2006-01-02")
 
 	if _, err := tx.Exec(r.Context(), `update test_runs set finished_at = now(), score = $1 where id = $2::uuid`, score, runID); err != nil {
@@ -241,7 +431,7 @@ func (s *Server) handleFinishTest(w http.ResponseWriter, r *http.Request) {
 		problem.Write(w, http.StatusInternalServerError, "Could not finish test")
 		return
 	}
-	problem.WriteJSON(w, http.StatusOK, map[string]int{"score": score})
+	problem.WriteJSON(w, http.StatusOK, map[string]any{"score": score, "accuracy": acc})
 }
 
 func streakEndingOn(ctx context.Context, tx pgx.Tx, uid string, nowUTC time.Time) (int, error) {

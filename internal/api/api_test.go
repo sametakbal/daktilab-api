@@ -182,7 +182,7 @@ func TestFullAPIFlowWithPostgres(t *testing.T) {
 		t.Fatalf("array progress = %d, want 400", res.Code)
 	}
 
-	// 3. Ranked test anti-cheat + scoring + leaderboard
+	// 3. Ranked test anti-cheat + progressive chunking + scoring + leaderboard
 	res = do("POST", "/api/tests", tok.AccessToken, `{"lang":"en","layout":"en-us"}`)
 	if res.Code != http.StatusOK {
 		t.Fatalf("start test = %d %s", res.Code, res.Body.String())
@@ -190,26 +190,33 @@ func TestFullAPIFlowWithPostgres(t *testing.T) {
 	var run struct {
 		ID   string `json:"id"`
 		Text string `json:"text"`
+		Done bool   `json:"done"`
 	}
 	_ = json.Unmarshal(res.Body.Bytes(), &run)
-	if len(run.Text) < 2500 {
-		t.Fatalf("passage too short: %d", len(run.Text))
+	if len(strings.Split(run.Text, " ")) != initialChunkWords {
+		t.Fatalf("initial chunk words = %d, want %d", len(strings.Split(run.Text, " ")), initialChunkWords)
+	}
+
+	if res = do("POST", "/api/tests/"+run.ID+"/begin", tok.AccessToken, ""); res.Code != http.StatusNoContent {
+		t.Fatalf("begin test = %d %s", res.Code, res.Body.String())
 	}
 
 	typed := strings.Join(strings.Split(run.Text, " ")[:3], " ") + " "
-	finishBody, _ := json.Marshal(map[string]any{"typed": typed, "accuracy": 98.5})
+	events := simulateHuman(typed, 150, 99)
+	finishBody, _ := json.Marshal(map[string]any{"mode": "continue", "events": events})
 
 	if res = do("POST", "/api/tests/"+run.ID+"/finish", tok.AccessToken, string(finishBody)); res.Code != http.StatusBadRequest {
 		t.Fatalf("early finish = %d, want 400", res.Code)
 	}
 
-	_, _ = pool.Exec(ctx, `update test_runs set started_at = now() - interval '61 seconds' where id = $1::uuid`, run.ID)
+	_, _ = pool.Exec(ctx, `update test_runs set began_at = now() - interval '61 seconds' where id = $1::uuid`, run.ID)
 	res = do("POST", "/api/tests/"+run.ID+"/finish", tok.AccessToken, string(finishBody))
 	if res.Code != http.StatusOK {
 		t.Fatalf("finish = %d %s", res.Code, res.Body.String())
 	}
 	var scored struct {
-		Score int `json:"score"`
+		Score    int     `json:"score"`
+		Accuracy float64 `json:"accuracy"`
 	}
 	_ = json.Unmarshal(res.Body.Bytes(), &scored)
 	if scored.Score != 3 {

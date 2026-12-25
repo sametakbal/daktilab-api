@@ -39,17 +39,22 @@ func (s *Server) routes() {
 		return auth.RequireBearer(s.tokens, fn)
 	}
 
+	authRL := newRateLimiter(20, 10)
+	testStartRL := newRateLimiter(8, 4)
+	testChunkRL := newRateLimiter(45, 12)
+	testFinishRL := newRateLimiter(8, 4)
+
 	// Health checks (both /actuator/health for compatibility and /health)
 	s.mux.HandleFunc("GET /actuator/health", s.handleHealth)
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 
 	// Public auth & OAuth
 	s.mux.HandleFunc("GET /api/auth/providers", s.authH.Providers)
-	s.mux.HandleFunc("POST /api/auth/signup", s.authH.SignUp)
-	s.mux.HandleFunc("POST /api/auth/signin", s.authH.SignIn)
-	s.mux.HandleFunc("POST /api/auth/refresh", s.authH.Refresh)
+	s.mux.HandleFunc("POST /api/auth/signup", authRL.wrapIP(s.authH.SignUp))
+	s.mux.HandleFunc("POST /api/auth/signin", authRL.wrapIP(s.authH.SignIn))
+	s.mux.HandleFunc("POST /api/auth/refresh", authRL.wrapIP(s.authH.Refresh))
 	s.mux.HandleFunc("POST /api/auth/signout", s.authH.SignOut)
-	s.mux.HandleFunc("POST /api/auth/exchange", s.authH.Exchange)
+	s.mux.HandleFunc("POST /api/auth/exchange", authRL.wrapIP(s.authH.Exchange))
 	s.mux.HandleFunc("GET /oauth2/authorization/{provider}", s.authH.OAuthStart)
 	s.mux.HandleFunc("GET /login/oauth2/code/{provider}", s.authH.OAuthCallback)
 
@@ -63,13 +68,18 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("PUT /api/me/username", requireAuth(s.handleSetUsername))
 	s.mux.HandleFunc("GET /api/progress", requireAuth(s.handleGetProgress))
 	s.mux.HandleFunc("PUT /api/progress", requireAuth(s.handlePutProgress))
-	s.mux.HandleFunc("POST /api/tests", requireAuth(s.handleStartTest))
-	s.mux.HandleFunc("POST /api/tests/{id}/finish", requireAuth(s.handleFinishTest))
+	s.mux.HandleFunc("POST /api/tests", requireAuth(testStartRL.wrapUser(s.handleStartTest)))
+	s.mux.HandleFunc("POST /api/tests/{id}/begin", requireAuth(testStartRL.wrapUser(s.handleBeginTest)))
+	s.mux.HandleFunc("POST /api/tests/{id}/chunk", requireAuth(testChunkRL.wrapUser(s.handleNextChunk)))
+	s.mux.HandleFunc("POST /api/tests/{id}/finish", requireAuth(testFinishRL.wrapUser(s.handleFinishTest)))
 }
 
 func (s *Server) Handler() http.Handler {
 	origin := s.cfg.FrontendOrigin()
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			reqOrigin := r.Header.Get("Origin")
 			if reqOrigin != "" && reqOrigin == origin {
