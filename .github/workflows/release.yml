@@ -1,0 +1,24 @@
+# Publishing a GitHub release moves the `release` branch to the released tag.
+# Coolify watches that branch, so only releases reach production.
+name: Promote release
+
+on:
+  release:
+    types: [released]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: promote-release
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name }}
+          fetch-depth: 0
+      - name: Move release branch to the tag
+        run: git push --force origin "HEAD:refs/heads/release"
